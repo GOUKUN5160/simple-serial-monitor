@@ -5,14 +5,14 @@ use crate::autodetect::{
 use crate::i18n::tr;
 use crate::process_lock;
 use crate::types::{
-    bytes_to_hex_compact, now_ms_and_local_datetime, ConnectionState, LineEnding, LogEntry,
-    LogKind, Parity, SerialConfig, StopBits,
+    bytes_to_hex_compact, local_system_time, now_ms_and_local_datetime, ConnectionState, LineEnding,
+    LogEntry, LogKind, Parity, SerialConfig, StopBits,
 };
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,7 +24,7 @@ use windows_sys::Win32::Devices::Communication::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -67,12 +67,13 @@ struct SessionInner {
     logs: VecDeque<LogEntry>,
     next_seq: u64,
     cmd_queue: VecDeque<PortCommand>,
-    log_file_path: PathBuf,
+    log_file_path: Option<PathBuf>,
     log_file: Option<File>,
 }
 
 pub struct PortSession {
     pub port_name: String,
+    log_dir: PathBuf,
     inner: Mutex<SessionInner>,
     wake_worker: Condvar,
     wake_subscribers: Condvar,
@@ -88,9 +89,6 @@ impl PortSession {
         log_dir: PathBuf,
     ) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&log_dir);
-        let safe_name = port_name.replace(['\\', '/', ':', '*'], "_");
-        let log_file_path = log_dir.join(format!("{}.log", safe_name));
-        let log_file = open_shared_log_file(&log_file_path);
 
         let mut cmd_queue = VecDeque::new();
         if auto_connect {
@@ -99,6 +97,7 @@ impl PortSession {
 
         let session = Arc::new(Self {
             port_name: port_name.clone(),
+            log_dir,
             inner: Mutex::new(SessionInner {
                 state: if auto_connect {
                     ConnectionState::Connecting
@@ -112,8 +111,8 @@ impl PortSession {
                 logs: VecDeque::with_capacity(512),
                 next_seq: 1,
                 cmd_queue,
-                log_file_path,
-                log_file,
+                log_file_path: None,
+                log_file: None,
             }),
             wake_worker: Condvar::new(),
             wake_subscribers: Condvar::new(),
@@ -142,8 +141,26 @@ impl PortSession {
             detected_eol: g.detected_eol,
             auto_locked: g.auto_locked,
             latest_seq: g.next_seq.saturating_sub(1),
-            log_file: g.log_file_path.to_string_lossy().to_string(),
+            log_file: g
+                .log_file_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
         }
+    }
+
+    fn begin_log_session(&self) -> std::io::Result<PathBuf> {
+        let now = local_system_time();
+        let (path, file) = create_session_log_file(&self.log_dir, &self.port_name, &now)?;
+        let mut g = self.inner.lock().unwrap();
+        g.log_file = Some(file);
+        g.log_file_path = Some(path.clone());
+        Ok(path)
+    }
+
+    fn end_log_session(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.log_file = None;
     }
 
     pub fn connect(&self) {
@@ -184,16 +201,18 @@ impl PortSession {
     pub fn clear_logs(&self) {
         let mut g = self.inner.lock().unwrap();
         g.logs.clear();
-        // Truncate live log file as well
+        // Truncate the current or most recent session log.
         g.log_file = None;
-        if let Ok(f) = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(&g.log_file_path)
-        {
-            g.log_file = Some(f);
+        if let Some(path) = g.log_file_path.as_ref() {
+            if let Ok(f) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path)
+            {
+                g.log_file = Some(f);
+            }
         }
         self.wake_subscribers.notify_all();
     }
@@ -297,13 +316,63 @@ impl PortSession {
     }
 }
 
-fn open_shared_log_file(path: &PathBuf) -> Option<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .open(path)
-        .ok()
+fn create_session_log_file(
+    log_dir: &Path,
+    port_name: &str,
+    now: &SYSTEMTIME,
+) -> std::io::Result<(PathBuf, File)> {
+    let date_dir = log_dir.join(format!(
+        "{:04}-{:02}M-{:02}D",
+        now.wYear, now.wMonth, now.wDay
+    ));
+    std::fs::create_dir_all(&date_dir)?;
+
+    let port = safe_log_port_name(port_name);
+    let stem = format!(
+        "[{}] {:04}-{:02}-{:02} {:02}-{:02}-{:02}.{:03}",
+        port,
+        now.wYear,
+        now.wMonth,
+        now.wDay,
+        now.wHour,
+        now.wMinute,
+        now.wSecond,
+        now.wMilliseconds
+    );
+
+    for index in 1..=u32::MAX {
+        let suffix = if index == 1 {
+            String::new()
+        } else {
+            format!(" ({index})")
+        };
+        let path = date_dir.join(format!("{stem}{suffix}.log"));
+        match OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "unable to allocate a unique session log file",
+    ))
+}
+
+fn safe_log_port_name(port_name: &str) -> String {
+    port_name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect()
 }
 
 struct WinSerialPort {
@@ -704,6 +773,7 @@ fn worker_loop(session: Arc<PortSession>) {
             match cmd {
                 PortCommand::Shutdown => {
                     drop(port_handle);
+                    session.end_log_session();
                     return;
                 }
                 PortCommand::Disconnect => {
@@ -720,6 +790,7 @@ fn worker_loop(session: Arc<PortSession>) {
                             ),
                         );
                     }
+                    session.end_log_session();
                     session.set_state(ConnectionState::Released);
                 }
                 PortCommand::Connect => {
@@ -900,6 +971,7 @@ fn worker_loop(session: Arc<PortSession>) {
                     } else {
                         tr("Connected", "接続しました")
                     };
+                    let log_error = session.begin_log_session().err();
                     had_connected_once = true;
                     session.set_state(ConnectionState::Connected);
                     session.push_log(
@@ -913,6 +985,12 @@ fn worker_loop(session: Arc<PortSession>) {
                             if cfg.auto_detect { " Auto" } else { "" }
                         ),
                     );
+                    if let Some(err) = log_error {
+                        session.push_log(
+                            LogKind::SysError,
+                            format!("Failed to create session log file: {err}"),
+                        );
+                    }
                     port_handle = Some(port);
                 }
                 Err(err) if err == ERROR_ACCESS_DENIED => {
@@ -1147,6 +1225,7 @@ fn worker_loop(session: Arc<PortSession>) {
                         tr("waiting for reconnect", "再接続を待機します")
                     ),
                 );
+                session.end_log_session();
                 session.set_state(ConnectionState::Disconnected { reason });
                 last_reconnect_try = Instant::now();
             }
@@ -1391,6 +1470,100 @@ fn run_active_autodetect(
 mod tests {
     use super::*;
     use crate::types::DisplayMode;
+
+    fn fixed_system_time() -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDayOfWeek: 2,
+            wDay: 8,
+            wHour: 9,
+            wMinute: 7,
+            wSecond: 6,
+            wMilliseconds: 5,
+        }
+    }
+
+    fn unique_test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ssm-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn test_session_log_path_uses_supercom_format() {
+        let log_dir = unique_test_dir("session-format");
+        let (path, file) = create_session_log_file(&log_dir, "COM10", &fixed_system_time()).unwrap();
+        drop(file);
+
+        assert_eq!(
+            path.parent().unwrap().file_name().unwrap().to_string_lossy(),
+            "2026-12M-08D"
+        );
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            "[COM10] 2026-12-08 09-07-06.005.log"
+        );
+
+        std::fs::remove_dir_all(log_dir).unwrap();
+    }
+
+    #[test]
+    fn test_session_log_collision_gets_unique_suffix() {
+        let log_dir = unique_test_dir("session-collision");
+        let now = fixed_system_time();
+        let (first, first_file) = create_session_log_file(&log_dir, "COM10", &now).unwrap();
+        let (second, second_file) = create_session_log_file(&log_dir, "COM10", &now).unwrap();
+        drop(first_file);
+        drop(second_file);
+
+        assert_ne!(first, second);
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "[COM10] 2026-12-08 09-07-06.005 (2).log"
+        );
+
+        std::fs::remove_dir_all(log_dir).unwrap();
+    }
+
+    #[test]
+    fn test_session_log_date_uses_connection_timestamp() {
+        let log_dir = unique_test_dir("session-midnight");
+        let before_midnight = SYSTEMTIME {
+            wHour: 23,
+            wMinute: 59,
+            wSecond: 59,
+            wMilliseconds: 999,
+            ..fixed_system_time()
+        };
+        let after_midnight = SYSTEMTIME {
+            wDay: 9,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+            ..fixed_system_time()
+        };
+        let (first, first_file) =
+            create_session_log_file(&log_dir, "COM10", &before_midnight).unwrap();
+        let (second, second_file) =
+            create_session_log_file(&log_dir, "COM10", &after_midnight).unwrap();
+        drop(first_file);
+        drop(second_file);
+
+        assert_ne!(first.parent(), second.parent());
+        assert_eq!(
+            second.parent().unwrap().file_name().unwrap().to_string_lossy(),
+            "2026-12M-09D"
+        );
+
+        std::fs::remove_dir_all(log_dir).unwrap();
+    }
 
     #[test]
     fn test_binary_packet_never_hidden() {
