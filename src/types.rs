@@ -474,11 +474,7 @@ pub fn bytes_to_bin(bytes: &[u8]) -> String {
     out
 }
 
-pub fn now_ms_and_local_datetime() -> (u64, String, String) {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+pub fn local_system_time() -> windows_sys::Win32::Foundation::SYSTEMTIME {
     let mut st = windows_sys::Win32::Foundation::SYSTEMTIME {
         wYear: 0,
         wMonth: 0,
@@ -492,6 +488,15 @@ pub fn now_ms_and_local_datetime() -> (u64, String, String) {
     unsafe {
         windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
     }
+    st
+}
+
+pub fn now_ms_and_local_datetime() -> (u64, String, String) {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let st = local_system_time();
     let time_str = format!(
         "{:02}:{:02}:{:02}.{:03}",
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds

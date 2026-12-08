@@ -116,7 +116,19 @@ Click the **`Agent API: 127.0.0.1:27182`** button in the top bar at any time to 
 
 ### 4. Real-Time Log Files (`logs/`)
 
-Date-stamped UTF-8 logs (`[YYYY-MM-DD HH:MM:SS.mmm]`) are flushed in real time to `logs/<PORT>.log` (opened with full read/write sharing) alongside `logs/status.json`.
+Every successful serial connection opens a new UTF-8 session log. The directory and file
+names use the connection time, for example:
+
+```text
+logs/2026-12M-08D/[COM10] 2026-12-08 09-07-06.005.log
+```
+
+Disconnect events are written to the current session file before it is closed. Reconnecting,
+including automatic USB reconnects, creates a new file rather than appending to the previous
+session. Each line still starts with the local timestamp `[YYYY-MM-DD HH:MM:SS.mmm]`.
+Log files are opened with full read/write sharing alongside `logs/status.json`.
+See [Session Log Files](docs/session-log-files.md) for the full lifecycle and
+compatibility details.
 
 ---
 
